@@ -1,0 +1,28 @@
+name: Offline checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check Python and the browser scripts
+        run: |
+          python -B -E -s -W error::ResourceWarning -m unittest -q
+          node --check i18n.js
+          node --check ui.js
+          bash -n 'Start Brainstorm.command'
+          bash -n 'Try Demo.command'
+      - name: Test a temporary, scripted meeting over loopback
+        run: python -B -E -s tools/check_demo.py

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axioma Brainstorm</title>
+<link href="/ui.css" rel="stylesheet">
+<script src="/i18n.js" defer></script>
+<script src="/ui.js" defer></script>
+</head>
+<body>
+<div class="shell">
+<aside id="rail">
+  <div class="logo"><span class="mark" aria-hidden="true">✳</span> Brainstorm</div>
+  <button class="add" id="new" data-i18n="newRoom">＋ New room</button>
+  <div class="caption" data-i18n="rooms">Your rooms</div>
+  <div id="titles"></div>
+  <footer><b>A X I O M A</b><div data-i18n="local">History saved on this device</div></footer>
+</aside>
+<main>
+  <header>
+    <button id="menu" class="mini" data-label="rooms">☰</button>
+    <h1 id="title">Brainstorm</h1>
+    <span id="demoBadge" hidden data-i18n="demo">Demo</span>
+    <button id="language" class="mini" type="button">中文</button>
+    <button id="context" class="mini" data-i18n="models">Models</button>
+  </header>
+  <div id="repairs" hidden></div>
+  <div class="floor" id="floor" hidden>
+    <div class="between"><b id="phase"></b><small id="summary"></small></div>
+    <div id="progress" hidden></div>
+    <button type="button" id="focus" hidden></button>
+    <div id="queue" data-label="order"></div>
+  </div>
+  <section id="feed" aria-live="polite" data-label="conversation"></section>
+  <div class="bottom">
+    <div class="livebar">
+      <div class="status" id="status" role="status"></div>
+      <button id="continue" class="mini" hidden data-i18n="continue">Continue ↗</button>
+      <button class="mini" id="skip" hidden data-i18n="skip">Skip speaker</button>
+      <button id="halt" hidden data-i18n="stop">Stop</button>
+    </div>
+    <div class="compose">
+      <textarea maxlength="8000" id="body" rows="2" data-label="message"></textarea>
+      <div class="actions">
+        <select id="who" data-label="mode">
+          <option value="free" selected data-i18n="free">Discussion</option>
+          <option value="all" data-i18n="all">One round</option>
+          <option value="cross" data-i18n="cross">Peer review</option>
+          <option value="codex">@Codex</option>
+          <option value="claude">@Claude</option>
+          <option value="gemini">@Gemini</option>
+          <option value="note" data-i18n="note">Pin a decision</option>
+        </select>
+        <select id="chair" data-label="chair">
+          <option value="codex">Codex</option>
+          <option value="claude">Claude</option>
+          <option value="gemini">Gemini</option>
+        </select>
+        <select id="first" data-label="first" hidden>
+          <option value="codex">Codex</option>
+          <option value="claude">Claude</option>
+          <option value="gemini">Gemini</option>
+        </select>
+        <button id="post" class="strong" disabled>Send ↑</button>
+      </div>
+    </div>
+    <div class="hint"><span id="mode"></span><span id="notice"></span></div>
+  </div>
+</main>
+<aside class="right" id="right">
+  <div class="between">
+    <h2 data-i18n="members">Participants</h2>
+    <div><button id="refreshModels" class="mini" data-i18n="refresh">Refresh</button> <button id="close" class="mini" data-i18n="close">Close</button></div>
+  </div>
+  <div id="people"></div>
+  <div class="blurb" id="blurb"></div>
+  <div class="decisions"><h2 data-i18n="pins">Your decisions</h2><div id="pins"></div></div>
+</aside>
+</div>
+<dialog id="modal" aria-labelledby="heading">
+  <div class="between"><h2 id="heading"></h2><button id="dismiss" class="mini" data-i18n="close">Close</button></div>
+  <div id="content"></div>
+  <p id="modalError" class="warning" hidden role="alert"></p>
+  <div class="launch"><button id="confirm" class="strong" data-i18n="confirm">Confirm</button></div>
+</dialog>
+<div id="toast" hidden role="alert"></div>
+</body>
+</html>

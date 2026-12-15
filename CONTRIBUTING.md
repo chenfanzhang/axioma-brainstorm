@@ -1,0 +1,18 @@
+# Contributing
+
+Use a small synthetic example to describe the problem. For an adapter change, include the client version and a test using a simulated client. Never submit credentials, real messages, workspace paths, session IDs, private URLs or screenshots of real meetings.
+
+From the repository root on macOS with Python 3.11 or newer, run
+
+```sh
+python3 -B -E -s -W error::ResourceWarning -m unittest -q
+python3 -B -E -s tools/check_demo.py
+node --check ui.js
+node --check i18n.js
+```
+
+The first two checks use only Python and the local machine. Node is optional for validating the browser scripts. The demo test uses an ephemeral local HTTP listener. No provider credentials are needed.
+
+Keep English and Chinese messages aligned. Preserve explicit source selection, one active speaker per room, cancellation, a bounded request count and clear separation of recommendations from user decisions. A failed resume must never silently create an unrelated session.
+
+Use synthetic fixtures for browser captures. Report security concerns privately as described in [SECURITY.md](SECURITY.md).
