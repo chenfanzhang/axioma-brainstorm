@@ -47,7 +47,7 @@ class TestFree(unittest.TestCase):
         self.wait()
         self.rooms.db.close()
 
-    def ask(self, agent, folder, prompt, sid, src, stop, *, model=None, report=None):
+    def ask(self, agent, folder, prompt, sid, src, stop, *, model=None, report=None, session_name=None):
         payload = json.loads(prompt.split("\n", 1)[1])
         stage = payload.get("发言阶段")
         i = len(self.calls)
@@ -143,13 +143,62 @@ class TestFree(unittest.TestCase):
         self.assertIn("只在一组试点", last["用户记录的决定"])
         self.assertIn("按日期分层抽样。", str(last["近期公开讨论（补充背景）"]))
 
+    def test_stale_waiting_page_cannot_start_or_publish_after_idle(self):
+        self.rooms.db.close()
+        self.rooms = brainstorm.Rooms(self.root, ask=self.ask, enable_mcp=True)
+        bridge = self.rooms.bridge
+        invite = self.request(action="invite", agent="claude")
+        auth = bridge.handle(dict(op="join", code=invite["code"]))["token"]
+        with patch.object(bridge, "_PRE_MEETING", 1), patch("bridge.time.monotonic", return_value=100.0):
+            bridge.handle(dict(op="wait", token=auth, immediate=True))
+            self.assertEqual(self.rooms.state()["seats"]["claude"]["bridge"], "waiting")
+        key = token()
+        with patch("bridge.time.monotonic", return_value=101.0):
+            for target in ("free", "all", "cross", "claude"):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Claude"):
+                    self.request(key=key, who=target)
+            self.assertTrue(bridge.handle(dict(op="wait", token=auth, immediate=True))["idle"])
+        state = self.rooms.state()
+        self.assertEqual(state["msgs"], [])
+        self.assertIsNone(state["busy"])
+        self.assertFalse(self.calls)
+        # The rejected send did not consume the idempotency key.
+        bridge.handle(dict(op="wait", token=auth, resume=True, immediate=True))
+        self.request(key=key, who="claude")
+        turn = bridge.handle(dict(op="wait", token=auth))
+        self.assertTrue(bridge.handle(dict(op="say", token=auth, turn_id=turn["turn_id"],
+                                           text="Resumed."))["ok"])
+        self.assertEqual([m["body"] for m in self.wait()["msgs"]], ["试点先做哪个部门？", "Resumed."])
+
+    def test_unready_window_blocks_only_the_selected_participant(self):
+        self.rooms.db.close()
+        self.rooms = brainstorm.Rooms(self.root, ask=self.ask, enable_mcp=True)
+        invite = self.request(action="invite", agent="claude")
+        with self.assertRaisesRegex(ValueError, "Claude"):
+            self.request(who="claude", language="en")
+        self.rooms.bridge.handle(dict(op="join", code=invite["code"]))
+        with self.assertRaisesRegex(ValueError, "Claude"):
+            self.request(who="all", language="en")
+        self.request(who="note")
+        self.request(who="codex")
+        self.assertEqual(len(self.wait()["msgs"]), 3)
+        self.assertEqual([c["agent"] for c in self.calls], ["codex"])
+
     def test_live_seat_receives_followup_and_meeting_end_without_rejoin(self):
         self.rooms.db.close()
         self.rooms = brainstorm.Rooms(self.root, ask=self.ask, enable_mcp=True)
         bridge = self.rooms.bridge
         bridge._POLL = 1
-        code = self.request(action='invite', agent='claude')['code']
+        english = self.request(action='invite', agent='claude', language='en')
+        self.assertIn('End this run on IDLE, FINISHED', english['instruction'])
+        ticket = self.request(action='invite', agent='claude', language='zh')
+        self.assertIn('收到 IDLE、FINISHED', ticket['instruction'])
+        for invite in (english,ticket):
+            self.assertIn('WAIT_AGAIN', invite['instruction'])
+        self.assertNotIn('24', ticket['instruction'].replace(ticket['code'], ''))
+        code = ticket['code']
         auth = bridge.handle(dict(op='join', code=code))['token']
+        bridge.handle(dict(op='wait', token=auth, immediate=True))
         self.answers = {2: more("转交如何确认？", "claude")}
         self.request()
         for stage, response in [('open', '交给客服。'), ('debate', '接手人必须签收。')]:

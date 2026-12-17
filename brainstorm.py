@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import sqlite3
 import sys
 import threading
@@ -43,13 +44,13 @@ def as_uuid(s):
         raise ValueError('Use the session UUID from the original client.') from None
 
 
-def real(a, folder, prompt, sid, src, stop, *, model=None, report=None):
+def real(a, folder, prompt, sid, src, stop, *, model=None, report=None, session_name=None):
     exe = binary(a)
     if not exe:
         raise RuntimeError(f'{AGENTS[a]} client not found. Install it and check PATH.')
     adapter = importlib.import_module(a+'_adapter')
     return adapter.reply(exe, str(folder), prompt, session_id=sid, source_id=src,
-                         timeout=300, cancel=stop, model=model, report=report)
+                         timeout=300, cancel=stop, model=model, report=report, session_name=session_name)
 
 
 def text(value, limit):
@@ -76,6 +77,18 @@ class Rooms:
         with self.db as d:
             d.executescript("""
             CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY,title TEXT,created REAL);
+            -- Keep the former visible rowid on upgrade. SQLite may reassign
+            -- implicit rowids after VACUUM. A retired number must not be reused.
+            CREATE TABLE IF NOT EXISTS room_numbers (
+                number INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL UNIQUE);
+            INSERT INTO room_numbers(number,room)
+                SELECT rowid,id FROM rooms WHERE NOT EXISTS (SELECT 1 FROM room_numbers);
+            INSERT INTO room_numbers(room)
+                SELECT id FROM rooms WHERE id NOT IN (SELECT room FROM room_numbers) ORDER BY rowid;
+            CREATE TRIGGER IF NOT EXISTS number_new_room AFTER INSERT ON rooms BEGIN
+                INSERT INTO room_numbers(room) SELECT NEW.id
+                WHERE NOT EXISTS (SELECT 1 FROM room_numbers WHERE room=NEW.id);
+            END;
             CREATE TABLE IF NOT EXISTS seats (room TEXT,agent TEXT,source TEXT,sid TEXT UNIQUE,
               through INTEGER DEFAULT 0,err TEXT DEFAULT '', PRIMARY KEY (room,agent));
             CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY AUTOINCREMENT,room TEXT,
@@ -114,7 +127,8 @@ class Rooms:
         return 'expired' if self._live(rid,a) and b=='offline' else b
     def state(self,rid=None):
         with self.guard:
-            rooms = [dict(r) for r in self.db.execute('SELECT * FROM rooms ORDER BY created DESC')]
+            rooms = [dict(r) for r in self.db.execute(
+                'SELECT n.number,r.* FROM rooms r JOIN room_numbers n ON n.room=r.id ORDER BY r.created DESC')]
             rid = rid or rooms[0]['id']
             if rid not in {r['id'] for r in rooms}:
                 raise ValueError('找不到这个议题。')
@@ -260,23 +274,27 @@ class Rooms:
             if who=='free':
                 if not isinstance(chair,str) or chair not in AGENTS:
                     raise ValueError('请选择一位主持人。')
-                for a in AGENTS:
-                    if self._connection(rid,a) in ('expired','invited'):
-                        raise ValueError(f'Pair or disconnect the original {AGENTS[a]} window before starting.')
             first=req.get('first','codex')
-            order_for(who,first)
+            targets=order_for(who,first)
             body=text(req.get('body'),8000)
             with self.db as d:
                 d.execute('INSERT INTO actions VALUES(?,?)',(key,rid))
                 start=self._add(rid,'human',body,who)
-            next_job=Discussion(chair,start,language) if who=='free' else Round(who,first,start,language) if who!='note' else None
+                next_job=Discussion(chair,start,language) if who=='free' else Round(who,first,start,language) if who!='note' else None
+                if next_job:
+                    required=[a for a in targets if self._live(rid,a)]
+                    blocked=self.bridge.start_meeting(rid,required=required)
+                    if blocked:
+                        # Roll back both the public message and its request ID.
+                        name=AGENTS[blocked]
+                        raise ValueError(f'{name} 原窗口未在等候。请先恢复等候或重新配对，草稿已保留。' if language=='zh'
+                                         else f'{name} is not listening. Resume or pair its window first. Your draft is saved.')
             if next_job:
                 self._start(rid,next_job)
             return self.state(rid)
 
     def _start(self,rid,job):
         self.events[rid]=job
-        self.bridge.start_meeting(rid)
         with self.db:
             self._save_floor(rid,job.floor)
         threading.Thread(target=self._run,args=(rid,job),daemon=True).start()
@@ -334,6 +352,12 @@ class Rooms:
                 return False
             seat,prompt,manual,cursor=work
             src=None if seat['sid'] else seat['source']
+            # A public room name may be sensitive. Use only a stable local
+            # number for the native label. It never identifies the session.
+            label=None
+            if not manual and not self.demo and not seat['sid'] and not (a=='claude' and src):
+                number=self.db.execute('SELECT number FROM room_numbers WHERE room=?',(rid,)).fetchone()[0]
+                label=f'Brainstorm-{number:03d}'
             job.enter(a,phase)
             with self.db as d:
                 d.execute('UPDATE seats SET err=? WHERE room=? AND agent=?',(('上轮未完成，请核对后再点名。' if job.language=='zh' else 'The previous turn was interrupted. Check before trying again.'),rid,a))
@@ -353,7 +377,8 @@ class Rooms:
             folder=self.root/'work'/rid/a
             folder.mkdir(parents=True,exist_ok=True,mode=0o700)
             sid,answer=self.ask(a,folder,prompt,seat['sid'],src,job.cancel,
-                                model=requested or None,report=report)
+                                model=requested or None,report=report,
+                                **({"session_name":label} if label else {}))
             if requested and not actual:
                 raise RuntimeError('客户端未确认指定模型，本条答复未发布。')
             sid=as_uuid(sid)
@@ -569,6 +594,16 @@ class Handler(BaseHTTPRequestHandler):
             self.emit(500,{'error':'操作未完成，请检查本地配置。' if language=='zh' else 'Check your local setup and try again.'})
 
 
+def publish_private(path, value):
+    fd, name = tempfile.mkstemp(prefix='.launch-', dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='ascii') as handle:
+            handle.write(value)
+        os.replace(name,path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def serve(root,launch=True,*,demo=False,enable_mcp=False):
     os.umask(0o077)
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -593,10 +628,10 @@ def serve(root,launch=True,*,demo=False,enable_mcp=False):
         server.rooms=Rooms(root,demo=demo,enable_mcp=enable_mcp)
         url='http://'+server.addr+'/#'+server.token
         if server.rooms.mcp_enabled:
-            (root/'live.port').write_text(str(server.server_port))
+            publish_private(root/'live.port',str(server.server_port))
         else:
             (root/'live.port').unlink(missing_ok=True)
-        (root/'live.link').write_text(url)
+        publish_private(root/'live.link',url)
         print('Brainstorm is running on this Mac. Press Ctrl+C to stop.', flush=True)
         if not launch or not webbrowser.open(url):
             print('Private, single-user URL. Do not share it.\n'+url,flush=True)
@@ -624,6 +659,10 @@ def main():
     mode.add_argument('--demo',action='store_true',help='Use a temporary room with scripted replies, without model clients.')
     mode.add_argument('--enable-mcp',action='store_true',help='Enable experimental original-window connections. Review MCP.md before use.')
     args=parser.parse_args()
+    # Background launchers may pass down SIG_IGN. The app and the demo
+    # send this process SIGINT to request an orderly shutdown.
+    if args.no_open and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     if args.demo:
         with tempfile.TemporaryDirectory(prefix="brainstorm-demo-") as folder:
             serve(Path(folder),not args.no_open,demo=True)

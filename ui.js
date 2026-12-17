@@ -11,16 +11,55 @@ const phases=new Set(['waiting','speaking','answered','passed','failed','skipped
 const links={invited:'inviteWaiting',joined:'paired',waiting:'listening',expired:'expired'};
 const paired=s=>!!s&&!!links[s.bridge];
 const roomName=r=>r.title==='First discussion'&&r.id===data?.rooms.at(-1)?.id?t('defaultRoom'):r.title;
-const statusLabel=s=>t(links[s.bridge]||'unpaired');
+const statusLabel=s=>t(s.bridge==='joined'&&!data.busy?'paused':links[s.bridge]||'unpaired');
 const brief=a=>agents.slice(agents.indexOf(a)).concat(agents.slice(0,agents.indexOf(a)));
 const el=(tag,cls='',text='')=>{const n=document.createElement(tag); n.className=cls;n.textContent=text;return n};
 const btn=(txt,cls,act)=>{const b=el('button',cls,txt); b.onclick=act;return b};
 const avatar=a=>el('span','avatar '+a,badges[a]);
-let data=null,toastTimer,refreshTimer,rev=0;
-function toast(s){clearTimeout(toastTimer);$('toast').textContent=s;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,5200)}
+let data=null,toastTimer,refreshTimer,rev=0,connectionIssue='';
+function roomNumber(room){
+ return Number.isSafeInteger(room.number)&&room.number>0?String(room.number).padStart(3,'0'):''
+}
+function labelRoom(node,room){
+ const number=roomNumber(room),name=roomName(room);
+ node.classList.toggle('numbered',!!number);
+ if(number)node.replaceChildren(el('span','topicNumber','#'+number+' '),el('span','topicText',name));
+ else node.textContent=name;
+ node.title=node.textContent;
+}
+function paintConnection(){
+ const issue=connectionIssue?t(connectionIssue):'';
+ for(const id of ['pageConnection','dialogConnection']){
+  $(id).hidden=!issue;
+  if($(id).textContent!==issue)$(id).textContent=issue
+ }
+ if(issue)document.title=t('reconnect');
+ $('new').disabled=!!issue;
+ for(const id of ['repairs','people','content','refreshModels','confirm','halt','skip'])$(id).inert=!!issue;
+ mode()
+}
+function offline(issue,room=data?.room){
+ if(connectionIssue==='pageExpired')return;
+ connectionIssue=issue;
+ ++rev;clearTimeout(refreshTimer);
+ paintConnection();
+ // A write may already have reached the server. Only refresh the view.
+ if(issue!=='pageExpired')refreshTimer=setTimeout(()=>load(room),2800)
+}
+function toast(s){if(connectionIssue)return;clearTimeout(toastTimer);$('toast').textContent=s;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,5200)}
 async function api(action,obj={}){
- const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Room-Key':key},body:JSON.stringify({action,...obj,language})});
- const body=await r.json();if(!r.ok)throw Error(body.error||t('reopen'));return body;
+ if(connectionIssue&&action!=='state')throw Error(t(connectionIssue));
+ let r,body;
+ try{
+  r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Room-Key':key},body:JSON.stringify({action,...obj,language})});
+  if(r.status!==403)body=await r.json()
+ }catch{
+  if(action!=='state')offline('restart');
+  throw Error(t('restart'))
+ }
+ if(r.status===403){offline('pageExpired');throw Error(t('pageExpired'))}
+ if(!r.ok)throw Error(body.error||t('reopen'));
+ return body
 }
 function modal(title,ok,action){
  $('heading').textContent=title;$('content').replaceChildren();$('confirm').textContent=ok;$('confirm').disabled=false;$('confirm').hidden=false;$('modalError').hidden=true;
@@ -29,7 +68,7 @@ function modal(title,ok,action){
  finally{$('confirm').disabled=false}};
  $('modal').showModal();return $('content');
 }
-function dialogError(e){$('modalError').textContent=e.message||t('unable');$('modalError').hidden=false}
+function dialogError(e){if(connectionIssue)return;$('modalError').textContent=e.message||t('unable');$('modalError').hidden=false}
 $('dismiss').onclick=()=>$('modal').close();
 function closeRails(){for (const id of ['rail','right'])$(id).classList.remove('open')}
 $('close').onclick=closeRails;
@@ -52,6 +91,10 @@ function copyBlock(title,value,short=false){
  });
  top.append(el('b','',title),copy);box.append(top,field);return box;
 }
+async function copyResume(a){
+ try{await navigator.clipboard.writeText(t('resumePrompt'));toast(t('resumeCopied',names[a]))}
+ catch{if(data.seats[a].bridge==='joined')bind(a)}
+}
 let dialogVersion=0;
 $('modal').addEventListener('close',()=>{dialogVersion++;$('content').replaceChildren()});
 async function bind(a,reconnectNow=false){
@@ -65,13 +108,17 @@ async function bind(a,reconnectNow=false){
   if(room===data.room)show(result);closeRails()});
  function pairing(invite){
   $('confirm').hidden=true;
-  content.replaceChildren(el('b','pairtitle',t('joinTitle',names[a])),
-    el('p','',t('joinHelp')));
+  content.replaceChildren(el('b','pairtitle',t('joinTitle',names[a])));
   if(invite){
+   content.append(el('p','',t('joinHelp')));
    const setup=el('details','setup');
    setup.append(el('summary','',t('setup')),
      copyBlock(t('config'),invite.config),copyBlock(t('code'),invite.code,true));
    content.append(copyBlock(t('invitation'),invite.instruction),setup);
+  }else if(s.bridge==='joined'){
+   const resume=el('div','resume');
+   resume.append(el('p','',t('resumeHelp')),copyBlock(t('resumeTitle'),t('resumePrompt')));
+   content.append(resume);
   }else{
    content.append(el('p','',s.bridge==='expired'?t('expiredHelp'):
     s.bridge==='invited'?t('inviteHelp'):t('listenHelp')));
@@ -85,13 +132,15 @@ async function bind(a,reconnectNow=false){
   });
   const tail=el('div','between connect');tail.append(status,revoke);content.append(tail);
   if(!data.mcpEnabled)content.append(el('p','',t('mcpOff')));
-  if(data.mcpEnabled&&!invite&&['expired','invited'].includes(s.bridge)){
+  if(data.mcpEnabled&&!invite){
    const reconnect=btn(s.bridge==='expired'?t('repair'):t('issue'),'add invite',()=>issue(reconnect));content.append(reconnect);
    if(reconnectNow&&s.bridge==='expired')issue(reconnect)
   }
  }
  if(paired(s))return pairing();
  async function issue(trigger){
+   if(!valid()||data.busy)return;
+   if(['joined','waiting'].includes(data.seats[a].bridge)&&!window.confirm(t('replacePair')))return;
    trigger.disabled=true;$('confirm').disabled=true;$('modalError').hidden=true;
    try{
     const ticket=await api('invite',{room,agent:a});
@@ -177,6 +226,7 @@ function fillModel(a){
  }else helper.textContent=t(modelDiscoveryEnabled?'afterReply':'loadHint');
  box.append(helper);
 }
+let standbyTimer;
 function renderPeople(){
  if(!data)return;
  $('demoBadge').hidden=!data.demo;
@@ -188,6 +238,7 @@ function renderPeople(){
  $('refreshModels').disabled=fetching.size>0||agents.every(a=>paired(data.seats[a]));
  $('refreshModels').title=t('loadHelp');
  $('blurb').textContent=t(data.demo?'demoCaption':'modelHint');
+ clearTimeout(standbyTimer);
  const alerts=data.demo?[]:agents.filter(a=>!data.seats[a].sid&&['expired','invited'].includes(data.seats[a].bridge));
  $('repairs').hidden=!alerts.length||!!data.busy;
  $('repairs').replaceChildren(...alerts.map(a=>{
@@ -196,6 +247,16 @@ function renderPeople(){
   row.append(el('span','',names[a]+' '+text),btn(expired?t('repair'):t('checkPair'),'mini',()=>bind(a,expired)));
   return row
  }));
+ // Leave a grace period for the client to resume waiting after its reply.
+ const paused=data.demo||!data.mcpEnabled?[]:agents.filter(a=>data.seats[a].bridge==='joined');
+ if(!data.busy&&paused.length)standbyTimer=setTimeout(()=>{
+  for(const a of paused){
+   const row=el('div','repair');
+   row.append(el('span','',names[a]+' '+t('resumeHint')),btn(t('resumeCopy'),'mini',()=>copyResume(a)));
+   $('repairs').append(row)
+  }
+  $('repairs').hidden=false
+ },6000);
  const people=[person('human')];
  for(const a of agents){
   const item=el('div','member'),box=el('div','modelBox');
@@ -275,6 +336,7 @@ function paintFloor(f,busy){
 const drafts=new Map();
 let commentFor=null;
 function show(next,repaint=false){
+ if(connectionIssue&&!repaint)return;
  ++rev;clearTimeout(refreshTimer);
  const changed=next.room!==data?.room;
  const feed=$('feed'),atBottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<90;
@@ -291,13 +353,26 @@ function show(next,repaint=false){
  const topics=repaint||changed||JSON.stringify(next.rooms)!==JSON.stringify(data?.rooms);
  data=next;const {room,rooms,busy,msgs,seats}=data;
  sessionStorage.setItem('room',room);
- $('title').textContent=roomName(rooms.find(r=>r.id===room));
- if(topics)$('titles').replaceChildren(...rooms.map(r=>btn(roomName(r),'topic '+(r.id===room?'active':''),()=>{closeRails();load(r.id)})));
+ const current=rooms.find(r=>r.id===room),number=roomNumber(current);
+ document.title=number?'Brainstorm-'+number:'Axioma Brainstorm';
+ if(topics){
+  labelRoom($('title'),current);
+  $('titles').replaceChildren(...rooms.map(r=>{
+   const item=btn('','topic '+(r.id===room?'active':''),()=>{closeRails();load(r.id)});
+   labelRoom(item,r);
+   if(r.id===room)item.setAttribute('aria-current','page');
+   return item
+  }))
+ }
  paintFloor(data.floor,busy);
  mode();
  if(seatChange){renderPeople();if(modelDiscoveryEnabled)for(const a of agents)fetchModels(a)}
  const line=$('content').querySelector('.bridgeStatus');
- if(line)line.textContent=statusLabel(seats[line.dataset.agent]);
+ if(line){
+  const seat=seats[line.dataset.agent],resume=$('content').querySelector('.resume');
+  line.textContent=statusLabel(seat);
+  if(resume)resume.hidden=!!busy||seat.bridge!=='joined'
+ }
  if(redraw){
   feed.replaceChildren();
   if(!msgs.length){
@@ -335,13 +410,22 @@ function show(next,repaint=false){
   if(!msgs.length)feed.scrollTop=0;
   else if(changed||atBottom)feed.scrollTop=feed.scrollHeight;
  }
- if(busy||agents.some(a=>paired(seats[a])))refreshTimer=setTimeout(()=>load(room),busy?700:2500)
+ if(connectionIssue)offline(connectionIssue,room);
+ else if(busy||agents.some(a=>paired(seats[a])))refreshTimer=setTimeout(()=>load(room),busy?700:2500)
 }
 async function load(room){
+ if(connectionIssue==='pageExpired')return;
  clearTimeout(refreshTimer);const id=++rev;
- try{const d=await api('state',{room});if(rev===id)show(d)}
- catch(e){if(rev!==id)return;if(room&&/找不到|not found|unknown room/i.test(e.message))return load(null);
- toast(e.message||t('restart'));$('status').textContent=t('reconnect');if(data?.busy||agents.some(a=>paired(data?.seats[a])))refreshTimer=setTimeout(()=>load(room),2800)}
+ let next;
+ try{next=await api('state',{room})}
+ catch(e){
+  if(rev!==id)return;
+  if(room&&/找不到|not found|unknown room/i.test(e.message))return load(null);
+  offline('restart',room);return
+ }
+ if(rev!==id)return;
+ if(connectionIssue){connectionIssue='';paintConnection()}
+ show(next)
 }
 function target(){
  const body=$('body').value.trim(),m=body.match(/^[@＠](codex|claude|gemini|all|全员)(?=[\s,，:：]|$)/i);
@@ -360,7 +444,7 @@ function mode(){
   brief($('first').value).map(a=>names[a]).join(' → ')+(who==='cross'?' · '+t('reviewLabel'):''):t('solo',names[who]);
  $('notice').textContent=comment?t('newline'):t('public');
  $('post').textContent=who==='note'?t('save'):free?t(data?.demo?'demoGo':'start')+' ↑':t('send');
- $('post').disabled=!data||pendingSend||savingModel||comment&&(!data.floor?.discussion||!target().body);
+ $('post').disabled=!!connectionIssue||!data||pendingSend||savingModel||comment&&(!data.floor?.discussion||!target().body);
  $('post').title=comment?t('commentTip'):'';
  $('body').placeholder=t(comment?'commentPrompt':free?'freePrompt':who==='note'?'notePrompt':'prompt');
 }
@@ -394,8 +478,10 @@ $('post').onclick=async()=>{
  if(!body){$('body').focus();return}
  const comment=who==='interject',action=comment?'interject':'send';
  const chair=$('chair').value,free=who==='free';
- if(free&&!data.busy){
-  const reconnect=agents.find(a=>['expired','invited'].includes(data.seats[a].bridge));
+ const targets=who==='note'||comment?[]:free?brief(chair):names[who]?[who]:brief(first);
+ const unavailable=()=>targets.find(a=>['expired','invited','joined'].includes(data.seats[a].bridge));
+ if(!data.busy){
+  const reconnect=unavailable();
   if(reconnect){bind(reconnect);return}
  }
  const obj={body,room,key:crypto.randomUUID()};
@@ -403,6 +489,8 @@ $('post').onclick=async()=>{
  else Object.assign(obj,{who,chair,first:free?chair:first});
  const sent=async()=>{
   if(pendingSend)return;
+  const offlineAgent=unavailable();
+  if(offlineAgent)throw Error(t('offlineReminder',names[offlineAgent]));
   pendingSend=true;mode();
   try{
    const result=await api(action,obj);
@@ -420,7 +508,6 @@ $('post').onclick=async()=>{
   try{await sent()}catch(e){toast(e.message);if(data.room===room)load(room)}
   return
  }
- const targets=free?brief(chair):names[who]?[who]:brief(first);
  const firstFree=free&&!data.msgs.some(m=>m.speaker==='human'&&m.phase==='free');
  const firstManual=!free&&who!=='note'&&targets.some(a=>(!data.seats[a].sid&&!paired(data.seats[a]))||!data.msgs.some(m=>m.speaker===a));
  if(firstFree||firstManual){
@@ -434,11 +521,6 @@ $('post').onclick=async()=>{
   for(const a of targets)box.append(person(a,data.seats[a]),el('small','pickSummary',shortChoice(a,data.seats[a])));
   for(const b of box.querySelectorAll('button'))b.remove();
   if(targets.some(a=>paired(data.seats[a])))box.append(el('p','',t('waitReminder')));
-  const offline=targets.filter(a=>['expired','invited'].includes(data.seats[a].bridge));
-  if(offline.length){
-   box.append(el('p','warning',t('offlineReminder',offline.map(a=>names[a]).join(', '))));
-   $('confirm').disabled=true;
-  }
   box.append(el('p','',t('adjustSources')))
  }else try{await sent()}catch(e){toast(e.message)}
 };
@@ -448,7 +530,8 @@ $('language').onclick=()=>{
  try{localStorage.setItem('brainstorm.language',language)}catch{}
  localizePage();
  if(data)show(data,true);
- else mode()
+ else mode();
+ if(connectionIssue)paintConnection()
 };
 localizePage();
 mode();load(sessionStorage.getItem('room'));

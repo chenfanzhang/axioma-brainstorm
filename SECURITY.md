@@ -9,6 +9,10 @@ This release candidate is for a single trusted user on a Mac. It has no team acc
 - Demo mode uses a temporary directory, scripted replies and no client integrations. A normal shutdown removes the directory. A crash may leave temporary files behind.
 - At startup the real app checks for executables. Model discovery starts when you click **Load models**. Opening the session picker checks supported local session metadata. No history is preselected.
 
+### Optional native window
+
+The local Mac build contains an explicit list of source files. It runs the bundled server with a separately installed Python runtime. It checks the local listener's owner, working directory, lock and interface before using the private launch link. A nonpersistent WebKit view accepts navigation only to this local service. The app uses the same Community storage as the browser version and does not install a login item. Number labels contain no room text. A client may still create a title from the first message on its own.
+
 ## When data leaves the app
 
 The local clients can contact their providers for sign-in, catalogs and generation. Shared messages, pinned decisions and relevant room history go to participating clients. A reply can carry information from a chosen branch or a paired window into the shared transcript and onward to other providers. An @mention selects a speaker. It does not create a private channel. Stop or skip cannot withdraw a request already sent.

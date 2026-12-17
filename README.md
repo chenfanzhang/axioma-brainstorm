@@ -28,6 +28,16 @@ python3 -B -E -s brainstorm.py
 
 Keep the terminal open. Press Control+C to stop. For a terminal-only launch add `--no-open` and keep the printed URL secret. If macOS restricts a downloaded launcher, inspect the source and use the Python command.
 
+### Optional Mac app
+
+Use an up-to-date Mac with recent Xcode Command Line Tools. The app targets macOS 12 or newer and needs system WebKit support for `dialog.showModal()` and `crypto.randomUUID()`. Older systems have not been tested. Run this command once from the source folder.
+
+```sh
+bash tools/build_macos.sh
+```
+
+Open **build/Brainstorm Community.app**. The local build bundles the interface and server source and uses Python 3.11+ from Homebrew or python.org. It is signed locally for your Mac. Quit an existing Community terminal server before switching. The red close button hides the window and preserves the draft. Choose Quit or press ⌘Q to stop the server the app started. Finish or stop active discussions first. The optional original-window connector stays disabled in this app. Use the browser launcher for the scripted demo and the opt-in connector.
+
 ## Your first live discussion
 
 1. **Check your clients.** Install and sign in to the participants you want to use. For the full discussion, start with all three. If only one is available, address it with `@Codex`, `@Claude` or `@Gemini` at the start of your message.
@@ -40,6 +50,10 @@ Try a small decision with an observable answer.
 > Our meetup has a budget of 5000 points. The large room costs 4100 and the small room costs 3000. Both fit. Prefer the large room if affordable. Ask Claude to check the arithmetic before deciding.
 
 While someone is speaking, add **“The final budget is 3500 points.”** A good result recommends the small room and reports 500 points left.
+
+## Returning to a discussion
+
+Each room has a stable local number, such as **#005**, even when two titles are identical. Each participating client resumes its own session by ID in that room. For supported new sessions, the app requests the display name `Brainstorm-005` without an extra model turn. Titles are cosmetic. The app preserves existing names on resume. A client can decline a rename without losing its reply.
 
 ## Where the context comes from
 

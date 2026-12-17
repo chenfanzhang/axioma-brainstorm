@@ -38,7 +38,7 @@ class TestFloor(unittest.TestCase):
         self.wait_idle()
         self.rooms.db.close()
 
-    def ask(self, agent, folder, prompt, sid, source, cancel, *, model=None, report=None):
+    def ask(self, agent, folder, prompt, sid, source, cancel, *, model=None, report=None, session_name=None):
         delta = json.loads(prompt.split("\n", 1)[1])["新增公开发言"]
         with self.lock:
             n = len(self.calls)

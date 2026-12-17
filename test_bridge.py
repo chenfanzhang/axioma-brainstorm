@@ -133,6 +133,245 @@ class BridgeTests(unittest.TestCase):
             self.assertIsNone(client.token)
             self.assertTrue(client.call("brainstorm_wait", {})["isError"])
 
+    def stream(self, peer="claude-code"):
+        from queue import Queue
+        inbox = Queue()
+        io = bridge._Stdio(inbox.put)
+        self.enterContext(patch.object(bridge, "_post", side_effect=lambda port, body: self.b.handle(body)))
+        self.addCleanup(self.close_stream, io)
+        io.dispatch(dict(id=0, method="initialize", params={"clientInfo": {"name": peer}}))
+        self.assertIn("result", inbox.get(timeout=1))
+        io.client.port, io.client.token = 8123, self.pair()
+        return io, inbox
+
+    def close_stream(self, io):
+        io.close()
+        self.b.revoke("room", "codex")
+        worker = io.worker
+        if worker:
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+
+    def listen(self, io, ident=1, progress=None, *, resume=False):
+        params = {"name": "brainstorm_wait", "arguments": {"resume": True} if resume else {}}
+        if progress is not None:
+            params["_meta"] = {"progressToken": progress}
+        io.dispatch({"id": ident, "method": "tools/call", "params": params})
+
+    def result(self, inbox, ident):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            item = inbox.get(timeout=1)
+            if "id" in item:
+                self.assertEqual(item["id"], ident)
+                self.assertFalse(item["result"]["isError"])
+                return item["result"]["content"][0]["text"]
+            self.assertEqual(item["method"], "notifications/progress")
+        self.fail("The original window did not finish listening")
+
+    def test_long_claude_calls_end_at_each_meeting_and_reuse_same_pairing(self):
+        self.b._POLL = .004
+        self.b._PRE_MEETING = .012
+        io, inbox = self.stream()
+        original_token = io.client.token
+        for ident in [1, 3]:
+            self.b.start_meeting("room")
+            self.listen(io, ident=ident, progress=0)
+            # Even 27 intervals without speaking must not drop an active seat.
+            for n in range(1, 28):
+                notification = inbox.get(timeout=1)
+                self.assertEqual(notification["method"], "notifications/progress")
+                self.assertEqual(notification["params"], {"progressToken": 0, "progress": n})
+            task = self.start()
+            turn = json.loads(self.result(inbox, ident))
+            self.assertEqual(turn["prompt"], "议题")
+            self.assertFalse(io.client.call("brainstorm_say", dict(turn_id=turn["turn_id"], text="OK"))["isError"])
+            self.assertEqual(task.result(1), "OK")
+            self.listen(io, ident=ident+1, progress="alive")
+            self.b.finish_meeting("room")
+            self.assertEqual(self.result(inbox, ident+1), bridge._FINISHED)
+            self.assertIsNone(io.pending)
+            self.assertEqual(io.client.token, original_token)
+            self.assertEqual(self.b.status("room", "codex"), "joined")
+
+    def test_claude_idle_deadline_does_not_depend_on_progress_support(self):
+        self.b._POLL = .006
+        self.b._PRE_MEETING = .025
+        io, inbox = self.stream()
+        for ident, progress in [(1, None), (2, "alive")]:
+            self.listen(io, ident, progress)
+            self.assertEqual(self.result(inbox, ident), bridge._IDLE)
+            self.assertIsNone(io.pending)
+            self.assertEqual(self.b.status("room", "codex"), "joined")
+        self.b.start_meeting("room")
+        self.listen(io, ident=3)
+        running = self.start()
+        turn = json.loads(self.result(inbox, 3))
+        self.assertTrue(self.ask(io.client.token, "say", turn_id=turn["turn_id"], text="resumed")["ok"])
+        self.assertEqual(running.result(1), "resumed")
+
+    def test_expired_pre_meeting_deadline_cleared_by_start_during_wait(self):
+        self.b._POLL = .025
+        self.b._PRE_MEETING = .06
+        io, inbox = self.stream()
+        self.listen(io, progress="test")
+        self.assertEqual(inbox.get(timeout=1)["method"], "notifications/progress")
+        self.b.start_meeting("room")
+        for _ in range(5):
+            self.assertEqual(inbox.get(timeout=1)["method"], "notifications/progress")
+        self.b.finish_meeting("room")
+        self.assertEqual(self.result(inbox, 1), bridge._FINISHED)
+
+    def test_finish_followed_by_instant_restart_still_releases_old_wait(self):
+        self.b._POLL = 2
+        token = self.pair()
+        self.b.start_meeting("room")
+        pending = self.pool.submit(self.ask, token)
+        for _ in range(100):
+            if self.b.status("room", "codex") == "waiting":
+                break
+            time.sleep(.003)
+        self.assertEqual(self.b.status("room", "codex"), "waiting")
+        with self.b._cv:
+            self.b.finish_meeting("room")
+            self.b.start_meeting("room")
+        self.assertEqual(pending.result(1), {"ok": True, "finished": True})
+        self.assertEqual(self.ask(token, immediate=True), {"ok": True, "meeting": True})
+
+    def test_cancelled_wait_cannot_take_a_turn_and_ping_stays_live(self):
+        io, inbox = self.stream("Claude Code")
+        self.listen(io)
+        for _ in range(100):
+            if self.b.status("room", "codex") == "waiting":
+                break
+            time.sleep(.003)
+        self.assertEqual(self.b.status("room", "codex"), "waiting")
+        io.dispatch({"method": "ping", "id": 7})
+        self.assertEqual(inbox.get(timeout=1)["id"], 7)
+        self.listen(io, ident=8)
+        self.assertIn("error", inbox.get(timeout=1))
+        io.dispatch({"method":"notifications/cancelled", "params":{"requestId":1}})
+        running = self.start()
+        self.listen(io, ident=9)
+        result = inbox.get(timeout=1)
+        self.assertEqual(result["id"], 9)
+        turn = json.loads(result["result"]["content"][0]["text"])
+        self.assertTrue(self.ask(io.client.token, "say", turn_id=turn["turn_id"], text="new")["ok"])
+        self.assertEqual(running.result(1), "new")
+
+    def test_revocation_ends_listener_without_progress(self):
+        self.b._POLL = .005
+        io, inbox = self.stream()
+        self.listen(io)
+        time.sleep(.05)
+        self.assertTrue(inbox.empty())
+        self.b.revoke("room", "codex")
+        self.assertTrue(inbox.get(timeout=1)["result"]["isError"])
+
+    def test_short_client_renews_within_one_budget_then_stops(self):
+        self.b._POLL = .005
+        self.b._PRE_MEETING = .05
+        io, inbox = self.stream("another-client")
+        self.listen(io)
+        self.assertEqual(self.result(inbox, 1), bridge._RENEW)
+        for i in range(2, 20):
+            self.listen(io, ident=i)
+            if self.result(inbox, i) == bridge._IDLE:
+                break
+        else:
+            self.fail("Each short poll incorrectly restarted the idle timer")
+        self.assertEqual(self.b.status("room", "codex"), "joined")
+        self.b.start_meeting("room")
+        self.listen(io, ident=20)
+        self.assertEqual(self.result(inbox, 20), bridge._RENEW)
+        self.b.finish_meeting("room")
+        self.listen(io, ident=21)
+        self.assertEqual(self.result(inbox, 21), bridge._FINISHED)
+
+    def test_direct_client_terminal_results_have_no_automatic_renewal(self):
+        io, _ = self.stream("short")
+        self.b._PRE_MEETING = .005
+
+        def wait():
+            return io.client.call("brainstorm_wait", {})["content"][0]["text"]
+
+        self.assertTrue(wait().startswith("IDLE"))
+        self.b.start_meeting("room")
+        self.assertTrue(wait().startswith("WAIT_AGAIN"))
+        self.b.finish_meeting("room")
+        self.assertTrue(wait().startswith("FINISHED"))
+        for msg in (bridge._IDLE,bridge._FINISHED):
+            self.assertNotIn("brainstorm_wait", msg)
+            self.assertNotIn(io.client.token, msg)
+        self.assertTrue(bridge._wait_content({"ok":True})["isError"])
+        self.assertTrue(io.client.call("brainstorm_wait", {"restart_idle":True})["isError"])
+
+    def test_explicit_resume_skips_a_stale_end_notice_only_once(self):
+        self.b._POLL = .005
+        io, inbox = self.stream("short")
+        self.b.start_meeting("room")
+        self.b.finish_meeting("room")  # no wait was in flight
+        self.assertEqual(self.b.status("room", "codex"), "joined")
+        self.listen(io, ident=1, resume=True)
+        self.assertEqual(self.result(inbox, 1), bridge._RENEW)
+        self.b.start_meeting("room")
+        self.b.finish_meeting("room")
+        self.assertEqual(self.b.status("room", "codex"), "joined")
+        self.listen(io, ident=2)
+        self.assertEqual(self.result(inbox, 2), bridge._FINISHED)
+
+    def test_late_automatic_wait_cannot_take_a_new_meetings_opening(self):
+        io, _ = self.stream()
+
+        def wait(args):
+            return io.client.call("brainstorm_wait", args)["content"][0]["text"]
+
+        self.b.start_meeting("room")
+        self.b.finish_meeting("room")
+        self.b.start_meeting("room")
+        task = self.start()
+        self.assertEqual(wait({}), bridge._FINISHED)
+        turn = json.loads(wait({"resume":True}))
+        self.assertTrue(self.ask(io.client.token, "say", turn_id=turn["turn_id"], text="ok")["ok"])
+        self.assertEqual(task.result(1),"ok")
+
+    def test_wait_schema_only_accepts_an_optional_boolean(self):
+        io, inbox = self.stream()
+        names = io.client.process({"id":1, "method":"tools/list"})["result"]["tools"]
+        schema = next(t["inputSchema"] for t in names if t["name"] == "brainstorm_wait")
+        self.assertEqual(schema["required"], [])
+        self.assertEqual(schema["properties"]["resume"]["type"], "boolean")
+        for bad in (None,1,0,True,"true",{"resume":"true"},{"resume":1},
+                    {"resume":True,"token":"spoof"},{"immediate":True}):
+            io.dispatch(dict(method="tools/call",id=3,params={"name":"brainstorm_wait","arguments":bad}))
+            self.assertTrue(inbox.get(timeout=1)["result"]["isError"])
+            self.assertIsNone(io.pending)
+        self.assertEqual(self.b.status("room","codex"),"joined")
+
+    def test_retry_after_cancel_refreshes_pre_meeting_budget_once(self):
+        self.b._POLL = .01
+        io, inbox = self.stream()
+        self.listen(io,progress=1)
+        self.assertEqual(inbox.get(timeout=1)["method"], "notifications/progress")
+        with self.b._cv:
+            old_end=self.b._seats["room","codex"].idle_until
+        io.dispatch({"method":"notifications/cancelled", "params":{"requestId":1}})
+        self.listen(io, ident=2, progress=2, resume=True)
+        for _ in range(100):
+            if inbox.get(timeout=1)["params"]["progressToken"] == 2:
+                break
+        else:
+            self.fail("The cancelled wait did not release the listener")
+        with self.b._cv:
+            new_end=self.b._seats["room","codex"].idle_until
+        self.assertGreater(new_end,old_end)
+        self.assertEqual(inbox.get(timeout=1)["method"], "notifications/progress")
+        with self.b._cv:
+            self.assertEqual(self.b._seats["room","codex"].idle_until,new_end)
+        self.b.start_meeting("room")
+        self.b.finish_meeting("room")
+        self.assertEqual(self.result(inbox, 2),bridge._FINISHED)
+
 
 if __name__ == "__main__":
     unittest.main()

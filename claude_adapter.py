@@ -127,8 +127,20 @@ def _parse(output):
     return data, assistant, configured
 
 
+def _supports_name(executable, cwd, timeout):
+    # Probe the installed print-mode CLI without a prompt. Never retry a real
+    # turn to recover from an unsupported flag.
+    try:
+        result = subprocess.run([executable, '-p', '--help'], cwd=cwd, env=_env(),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=min(2, timeout))
+        return result.returncode == 0 and b'--name <name>' in result.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def reply(executable, cwd, prompt, session_id=None, source_id=None, timeout=180, cancel=None,
-          model=None, report=None):
+          model=None, report=None, session_name=None):
     if source_id is not None and session_id is not None:
         raise RuntimeError('Specify only one Claude session.')
     argv = [executable, *_BASE]
@@ -145,6 +157,16 @@ def reply(executable, cwd, prompt, session_id=None, source_id=None, timeout=180,
         argv += ['--resume', target]
         if source_id is not None:
             argv.append('--fork-session')
+    elif (isinstance(session_name, str) and re.fullmatch(r'Brainstorm-[0-9]{3,19}', session_name)
+          and not (cancel and cancel.is_set()) and timeout > 0):
+        # Process arguments may be visible locally. Never put a topic title in
+        # them and never rename an existing or fork-source conversation.
+        end = time.monotonic() + timeout
+        if _supports_name(executable, cwd, timeout):
+            argv += ['--name', session_name]
+        timeout = end - time.monotonic()
+        if timeout <= 0:
+            raise RuntimeError('Claude timed out. Check your sign-in and session.')
     if cancel and cancel.is_set():
         raise RuntimeError('Claude request cancelled.')
     process = subprocess.Popen(argv, cwd=cwd, env=_env(), start_new_session=True, stdin=subprocess.PIPE,

@@ -16,6 +16,13 @@ class ClaudeTests(unittest.TestCase):
         self.src = str(uuid.uuid4())
         self.bin.write_text('''#!/usr/bin/env python3
 import pathlib,sys,os,json,time
+if '--help' in sys.argv:
+    assert sys.argv[1:]==['-p','--help'] and not sys.stdin.read()
+    if pathlib.Path('unsupported').exists(): print('Usage: claude')
+    elif pathlib.Path('error').exists(): sys.exit(2)
+    else: print('  -n, --name <name>   Display name')
+    sys.exit()
+with open('turns','a') as out: print('called',file=out)
 pathlib.Path("called").write_text(json.dumps(sys.argv[1:]))
 question=sys.stdin.read()
 if '--input-format' in sys.argv:
@@ -61,6 +68,30 @@ print(json.dumps(result))
         self.assertEqual(f[f.index('--resume')+1],self.src)
         self.assertEqual(self.ask(self.sid,session_id=self.sid),(self.sid,'ok'))
         self.assertNotIn('--fork-session',self.flags())
+    def test_print_name_only_on_first_new_turn(self):
+        name='Brainstorm-005'
+        self.assertEqual(self.ask(self.sid,session_name=name),(self.sid,'ok'))
+        flags=self.flags()
+        self.assertEqual(flags[flags.index('--name')+1],name)
+        self.assertEqual((self.d/'turns').read_text().splitlines(),['called'])
+        for opts in ({'source_id':self.src},{'session_id':self.sid}):
+            self.assertEqual(self.ask(self.sid,session_name=name,**opts),(self.sid,'ok'))
+            self.assertNotIn('--name',self.flags())
+        for value in ('--flag',5,'Brainstorm-005 · 议题','Brainstorm-005\n'):
+            self.assertEqual(self.ask(self.sid,session_name=value),(self.sid,'ok'))
+            self.assertNotIn('--name',self.flags())
+            self.assertNotIn('议题',str(self.flags()))
+    def test_missing_name_capability_falls_back_before_sending_without_retry(self):
+        for index,flag in enumerate(('unsupported','error'),1):
+            marker=self.d/flag
+            marker.touch()
+            self.assertEqual(self.ask(self.sid,session_name='Brainstorm-005'),(self.sid,'ok'))
+            self.assertNotIn('--name',self.flags())
+            self.assertEqual((self.d/'turns').read_text().splitlines(),['called']*index)
+            marker.unlink()
+        with self.assertRaises(RuntimeError):
+            self.ask('fail',session_name='Brainstorm-005')
+        self.assertEqual((self.d/'turns').read_text().splitlines(),['called']*3)
     def test_bad_session(self):
         for prompt,kwargs in [(self.src,{'source_id':self.src}),(self.src,{'session_id':self.sid}),
                               ('invalid',{}),('fail',{})]:

@@ -2,6 +2,7 @@
 
 https://antigravity.google/docs/ide/extensions/acp/
 https://agentclientprotocol.com/protocol/v1/session-config-options
+https://agentclientprotocol.com/protocol/v1/session-titles
 Only the public text stream is returned. No login, fallback or transcript scraping.
 """
 import json
@@ -226,7 +227,20 @@ class _Client:
                 self.model += "-" + selected_level
         _check(data, self.model)
 
-    def run(self, folder, prompt, previous, source, requested, report):
+    def name_new_session(self, info, name):
+        # ACP v1 requires the capability object, including an empty {}. Never
+        # substitute a /rename prompt or touch an existing conversation.
+        caps = info.get("agentCapabilities")
+        sessions = caps.get("sessionCapabilities") if isinstance(caps, dict) else None
+        if not isinstance(sessions, dict) or not isinstance(sessions.get("title"), dict):
+            return
+        # The answer is already complete. Bound this final metadata request and
+        # keep the answer even if this version of agy cannot store the title.
+        self.deadline = min(self.deadline, time.monotonic() + 0.5)
+        with suppress(RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.rpc("session/set_title", sessionId=self.sid, title=name)
+
+    def run(self, folder, prompt, previous, source, requested, report, session_name=None):
         info = self.rpc("initialize", protocolVersion=1, clientCapabilities={},
                         clientInfo={"name": "Brainstorm", "version": "0.1.0"})
         if info.get("protocolVersion") != 1:
@@ -252,11 +266,15 @@ class _Client:
             raise RuntimeError("Gemini did not complete this turn. Reply withheld.")
         if report is not None:
             report(self.model, "configured")
+        if (previous is None and isinstance(session_name, str)
+                and len(session_name) <= 96 and session_name.isprintable()
+                and re.fullmatch(r"Brainstorm-[0-9]{3,19}(?: · .+)?", session_name)):
+            self.name_new_session(info, session_name)
         return self.sid, answer
 
 
 def reply(executable, cwd, prompt, session_id=None, source_id=None, timeout=180, cancel=None,
-          model=None, report=None) -> tuple[str, str]:
+          model=None, report=None, session_name=None) -> tuple[str, str]:
     if model is not None and not _gemini(model):
         raise RuntimeError("Select a direct Gemini model.")
     if ((session_id is not None and source_id is not None)
@@ -274,7 +292,8 @@ def reply(executable, cwd, prompt, session_id=None, source_id=None, timeout=180,
             cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, bufsize=0, env=_env())
         try:
-            return _Client(proc, deadline, cancel).run(folder, prompt, session_id, source_id, model, report)
+            return _Client(proc, deadline, cancel).run(folder, prompt, session_id, source_id, model,
+                                                        report, session_name)
         finally:
             proc.stdin.close()
             proc.stdout.close()

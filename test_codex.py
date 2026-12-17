@@ -1,4 +1,5 @@
 """Offline protocol checks. All subprocesses are temporary Python test doubles."""
+import json
 import pathlib
 import tempfile
 import threading
@@ -16,7 +17,12 @@ case = os.path.basename(sys.argv[0])
 def send(**msg):
     print(json.dumps(msg), flush=True)
 def read():
-    return json.loads(sys.stdin.readline())
+    line=sys.stdin.readline()
+    if not line: sys.exit(0)
+    msg=json.loads(line)
+    with open("methods","a") as log:
+        print(json.dumps(msg if msg.get("method")=="thread/name/set" else msg.get("method")),file=log)
+    return msg
 def event(text, phase="final_answer", thread=sid, turn="t"):
     send(method="item/completed", params=dict(threadId=thread,turnId=turn,
         item=dict(type="agentMessage",phase=phase,text=text,id="m")))
@@ -48,20 +54,27 @@ else:
 assert params["sandbox"]=="read-only" and params["approvalPolicy"]=="never"
 if case in ("fork","wrong","reject"):
     assert msg["method"]=="thread/fork" and params["threadId"]==old
-elif case=="resume":
+elif case in ("resume", "wrong-resume"):
     assert msg["method"]=="thread/resume" and params["threadId"]==sid
 else:
     assert msg["method"]=="thread/start" and "threadId" not in params
 if case=="reject":
     send(id=2,error={"message":"redacted-internal-detail"})
     sys.exit()
-result=dict(thread={"id":old if case=="wrong" else sid},cwd=os.getcwd(),
+result=dict(thread={"id":old if case in ("wrong","wrong-resume") else sid},cwd=os.getcwd(),
     sandbox={"type":"readOnly","networkAccess":case=="unsafe"},approvalPolicy="never")
+if case=="policy":
+    result["approvalPolicy"]="on-request"
+if case=="unsafe-sandbox":
+    result["sandbox"]["type"]="workspaceWrite"
+if case=="cwd":
+    result["cwd"]=os.path.dirname(os.getcwd())
 if case!="absent":
     result["model"]="demo-b" if case=="mismatch" else "demo-a"
 send(id=2,result=result)
-if case in ("wrong","unsafe","mismatch") or (case=="absent" and requested):
-    sys.exit()
+if case in ("wrong","wrong-resume","unsafe","policy","unsafe-sandbox","cwd","mismatch") or (case=="absent" and requested):
+    read()  # The client must close the stream without a prompt or metadata update.
+    sys.exit(1)
 if case=="stall":
     time.sleep(10)
 turn=read()
@@ -98,6 +111,17 @@ event("noise",thread=old)
 event("noise",turn="other")
 send(method="turn/completed",params=dict(threadId=sid,turn={
     "id":"t","status":"failed" if case=="failed" else "completed"}))
+# Log extra requests even if the adapter ignores metadata errors.
+while True:
+    msg=read()
+    if case=="name-error":
+        send(id=msg["id"],error={"code":-32601,"message":"unsupported"})
+    elif case=="name-timeout":
+        time.sleep(10)
+    elif case=="name-drop":
+        sys.exit()
+    else:
+        send(id=msg["id"],result={})
 '''
 
 
@@ -109,14 +133,53 @@ class TestCodex(unittest.TestCase):
             stub.chmod(0o700)
             cwd = pathlib.Path(d, "workspace")
             cwd.mkdir()
-            if case.startswith("catalog"):
-                return catalog(str(stub), str(cwd), **kw)
-            return reply(str(stub), str(cwd), "问题", **kw)
+            try:
+                if case.startswith("catalog"):
+                    return catalog(str(stub), str(cwd), **kw)
+                return reply(str(stub), str(cwd), "问题", **kw)
+            finally:
+                log = cwd / "methods"
+                self.methods = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_new_and_fork_get_one_metadata_label_after_one_turn(self):
+        for case, opts in [("start", {}), ("fork", {"source_id": OLD}), ("name-error", {}),
+                           ("name-timeout", {}), ("name-drop", {})]:
+            with self.subTest(case=case):
+                name = "Brainstorm-005 · 示例议题" if opts else "Brainstorm-005"
+                start = time.monotonic()
+                self.assertEqual(self.call(case, session_name=name, **opts), (SID, "回复"))
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertEqual(self.methods, ["initialize", "initialized",
+                    "thread/fork" if opts else "thread/start", "turn/start",
+                    {"id":4, "method":"thread/name/set", "params":{"threadId":SID, "name":name}}])
+
+    def test_resume_invalid_names_and_failed_turns_are_not_renamed(self):
+        self.assertEqual(self.call("resume",session_id=SID,session_name="Brainstorm-005"),(SID,"回复"))
+        self.assertEqual(self.methods,["initialize","initialized","thread/resume","turn/start"])
+        for name in (None, "--flag", "Brainstorm-005 · X\nY", "Brainstorm-005 · "+"x"*150, 5):
+            self.assertEqual(self.call("start",session_name=name),(SID,"回复"))
+            self.assertEqual(self.methods,["initialize","initialized","thread/start","turn/start"])
+        with self.assertRaises(RuntimeError):
+            self.call("failed",session_name="Brainstorm-005")
+        self.assertEqual(self.methods,["initialize","initialized","thread/start","turn/start"])
+
+    def test_unsafe_or_wrong_session_sends_neither_prompt_nor_title(self):
+        for case, opts, method in [
+                ("wrong", {"source_id": OLD}, "thread/fork"),
+                ("wrong-resume", {"session_id": SID}, "thread/resume"),
+                ("unsafe", {}, "thread/start"), ("policy", {}, "thread/start"),
+                ("unsafe-sandbox", {}, "thread/start"), ("cwd", {}, "thread/start")]:
+            with self.subTest(case=case):
+                expected = "session mismatch" if case.startswith("wrong") else "read-only"
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    self.call(case, session_name="Brainstorm-005", **opts)
+                self.assertEqual(self.methods, ["initialize", "initialized", method])
 
     def test_visible_paginated_catalog_without_turn(self):
         self.assertEqual(self.call("catalog"), {
             "options": [{"id": "demo-a", "label": "Demo A"}, {"id": "demo-b", "label": "demo-b"}],
             "default": "demo-a"})
+        self.assertEqual(self.methods, ["initialize","initialized","model/list","model/list"])
         with self.assertRaisesRegex(RuntimeError, "pagination"):
             self.call("catalog-cycle")
 

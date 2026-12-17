@@ -1,6 +1,7 @@
 """Offline tests only. Every child process is a fake ACP server."""
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -47,6 +48,9 @@ for line in sys.stdin:
     if op == 'initialize':
         assert data['clientCapabilities']=={}
         result={'protocolVersion':1}
+        if case.startswith("title") or case in ("unsafe", "partial"):
+            title={"title-null":None,"title-invalid":True}.get(case,{})
+            result["agentCapabilities"]={"sessionCapabilities":{"title":title}}
     elif op in ('session/new','session/fork','session/resume'):
         assert data['mcpServers'] == []
         if case == 'fail':
@@ -69,6 +73,17 @@ for line in sys.stdin:
         elif case!='ignore':
             model=data['value']
         result=options()
+    elif op == 'session/set_title':
+        assert data['sessionId']=='child'
+        assert data['title'] in ('Brainstorm-005 · 示例议题','Brainstorm-006')
+        Path('stored').write_text(data['title'])
+        if case=='title-denied':
+            send(id=i,error={'code':-32602,'message':'private'})
+            continue
+        if case=='title-stall':
+            time.sleep(8)
+        chunk('agent_message_chunk','private')
+        result={'title':data['title']}
     elif op == 'session/prompt':
         expected = {'explicit':'gemini-4-carbon-low','first':'gemini-4-carbon-medium',
                     'current':'gemini-4-carbon-low','split':'gemini-4-neon',
@@ -121,6 +136,44 @@ class TestGeminiAdapter(unittest.TestCase):
 
     def test_new(self):
         self.assertEqual(self.chat(), ("child", "公开"))
+
+    def test_name_new_and_fork_with_metadata_only(self):
+        for opts, title in [({}, "Brainstorm-005 · 示例议题"), ({"source_id":"old"}, "Brainstorm-006")]:
+            with self.subTest(opts=opts):
+                self.assertEqual(self.chat("title", session_name=title, **opts), ("child", "公开"))
+                self.assertEqual((self.path / "stored").read_text(), title)
+                calls = (self.path / "operations").read_text().splitlines()
+                self.assertEqual(calls[-2:], ["session/prompt", "session/set_title"])
+                self.assertEqual(calls.count("session/prompt"), 1)
+                (self.path / "operations").unlink()
+
+    def test_no_rename_for_resume_missing_name_or_unadvertised_capability(self):
+        for case, opts in [("", {}), ("title-null", {}), ("title-invalid", {}),
+                           ("title", {"session_id":"child"}), ("title", {"session_name":None}),
+                           ("title", {"session_name":"Brainstorm-005 · X\nY"}),
+                           ("title", {"session_name":"--flag"})]:
+            with self.subTest(case=case, opts=opts):
+                self.assertEqual(self.chat(case, **{"session_name":"Brainstorm-006", **opts}),
+                                 ("child", "公开"))
+        calls = (self.path / "operations").read_text().splitlines()
+        self.assertNotIn("session/set_title", calls)
+        self.assertEqual(calls.count("session/prompt"), 7)
+
+    def test_no_rename_for_reused_source_id_or_incomplete_response(self):
+        for case in ("unsafe", "partial"):
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                self.chat(case, source_id="old", session_name="Brainstorm-006")
+        self.assertNotIn("session/set_title", (self.path / "operations").read_text())
+
+    def test_title_failure_preserves_answer_without_retry(self):
+        for case in ("title-denied", "title-stall"):
+            with self.subTest(case=case):
+                start = time.monotonic()
+                self.assertEqual(self.chat(case, session_name="Brainstorm-006"), ("child", "公开"))
+                self.assertLess(time.monotonic() - start, 4)
+        calls = (self.path / "operations").read_text().splitlines()
+        self.assertEqual(calls.count("session/prompt"), 2)
+        self.assertEqual(calls.count("session/set_title"), 2)
 
     def test_catalog_reads_only_model_listing(self):
         self.executable.write_text("""#!/usr/bin/env python3

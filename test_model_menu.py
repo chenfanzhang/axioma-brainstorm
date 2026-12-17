@@ -34,7 +34,7 @@ class TestChoices(unittest.TestCase):
         return dict(options=[{'id':a+'-1','label':'A'},{'id':a+'-2','label':'B'},
                              {'id':'--fake'},{'id':'a b'},{'id':'a\nz'}],default=a+'-1')
 
-    def ask(self,a,folder,prompt,sid,src,cancel,*,model=None,report=None):
+    def ask(self,a,folder,prompt,sid,src,cancel,*,model=None,report=None,session_name=None):
         self.calls.append((a,model,sid))
         if self.slow:
             self.slow.wait(2)

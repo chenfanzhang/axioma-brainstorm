@@ -41,10 +41,10 @@ class TestRooms(unittest.TestCase):
         self.close()
         self.rooms = brainstorm.Rooms(self.root, ask=self.ask)
 
-    def ask(self, agent, folder, prompt, sid, src, stop, *, model=None, report=None):
+    def ask(self, agent, folder, prompt, sid, src, stop, *, model=None, report=None, session_name=None):
         header, raw = prompt.split("\n", 1)
         payload = json.loads(raw)
-        call = dict(agent=agent, folder=folder, header=header, sid=sid, src=src,
+        call = dict(agent=agent, folder=folder, header=header, sid=sid, src=src, session_name=session_name,
                     delta=payload["新增公开发言"], notes=payload["用户记录的决定"])
         self.calls.append(call)
         if self.effect:
@@ -71,6 +71,42 @@ class TestRooms(unittest.TestCase):
 
     def bodies(self, i):
         return [m["body"] for m in self.calls[i]["delta"]]
+
+    def test_legacy_display_numbers_preserve_gaps_and_are_not_recycled(self):
+        # Simulate an old installation where a higher number has been shown.
+        rid = self.rooms.create("第二个议题")
+        with self.rooms.db as db:
+            db.execute("DROP TRIGGER number_new_room")
+            db.execute("DROP TABLE room_numbers")
+            db.execute("UPDATE rooms SET rowid=18 WHERE id=?", (rid,))
+        def numbers():
+            return {r["id"]:r["number"] for r in self.rooms.state()["rooms"]}
+        self.restart()
+        self.assertEqual(numbers(),{self.rid:1,rid:18})
+        self.rooms.db.execute("VACUUM")
+        self.restart()
+        self.assertEqual(numbers(),{self.rid:1,rid:18})
+        with self.rooms.db as db:
+            db.execute("DELETE FROM rooms WHERE id=?",(rid,))
+        next_id = self.rooms.create("另一个议题")
+        self.assertEqual(numbers(),{self.rid:1,next_id:19})
+        self.assertFalse(self.calls)
+
+    def test_same_title_separate_sessions_unchanged_on_resume(self):
+        first, second = (self.rooms.create("unpublished title") for _ in range(2))
+        a=self.send("all","A",rid=first)
+        b=self.send("all","B",rid=second)
+        self.assertEqual([c["session_name"] for c in self.calls],
+                         ["Brainstorm-002"]*3 + ["Brainstorm-003"]*3)
+        self.restart()
+        self.assertEqual(len(self.calls),6)
+        self.send("all","A again",rid=first)
+        self.assertEqual(len(self.calls),9)
+        self.assertEqual(len({s["sid"] for state in (a,b) for s in state["seats"].values()}),6)
+        for call in self.calls[6:]:
+            self.assertEqual(call["sid"],a["seats"][call["agent"]]["sid"])
+            self.assertIsNone(call["session_name"])
+            self.assertNotIn("Brainstorm-00",call["header"])
 
     def test_private_forks_sequential_visibility_and_restart(self):
         agents = ["codex", "claude", "gemini"]

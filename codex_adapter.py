@@ -55,7 +55,7 @@ def _list_models(rpc):
     raise _Stop("Codex returned inconsistent model pagination.")
 
 
-def _exchange(p, cwd, prompt, session_id, source_id, deadline, cancel, model, list_only):
+def _exchange(p, cwd, prompt, session_id, source_id, deadline, cancel, model, list_only, session_name):
     buf = bytearray()
     out, incoming = p.stdin.fileno(), p.stdout.fileno()
     os.set_blocking(out, False)
@@ -190,10 +190,21 @@ def _exchange(p, cwd, prompt, session_id, source_id, deadline, cancel, model, li
                 raise _Stop("Codex did not complete this turn.")
             if not answer:
                 raise _Stop("Codex returned no final answer.")
+            if (session_id is None and isinstance(session_name, str)
+                    and len(session_name) <= 96 and session_name.isprintable()
+                    and re.fullmatch(r"Brainstorm-[0-9]{3,19}(?: · .+)?", session_name)):
+                # Label only a verified new thread after its first successful turn.
+                # A missing/slow metadata endpoint must not cost us the reply or
+                # cause a second turn. A user may have renamed a resumed thread.
+                deadline = min(deadline, time.monotonic() + 0.75)
+                try:
+                    rpc(4, "thread/name/set", {"threadId": sid, "name": session_name})
+                except (_Stop, OSError, ValueError, TypeError, KeyError, AttributeError):
+                    pass
             return sid, answer, configured
 
 
-def _run(executable, cwd, prompt, session_id, source_id, timeout, cancel, model, list_only):
+def _run(executable, cwd, prompt, session_id, source_id, timeout, cancel, model, list_only, session_name=None):
     try:
         if session_id is not None and source_id is not None:
             raise _Stop("Specify only one Codex session.")
@@ -223,7 +234,8 @@ def _run(executable, cwd, prompt, session_id, source_id, timeout, cancel, model,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              bufsize=0, start_new_session=True)
         try:
-            return _exchange(p, cwd, prompt, session_id, source_id, deadline, cancel, model, list_only)
+            return _exchange(p, cwd, prompt, session_id, source_id, deadline, cancel, model,
+                             list_only, session_name)
         finally:
             p.stdin.close()
             p.stdout.close()
@@ -250,10 +262,10 @@ def catalog(executable, cwd, timeout=15):
 
 
 def reply(executable, cwd, prompt, session_id=None, source_id=None, timeout=180, cancel=None,
-          model=None, report=None):
+          model=None, report=None, session_name=None):
     """Resume only the room's ID, fork only an explicitly selected source, or start."""
     sid, answer, configured = _run(executable, cwd, prompt, session_id, source_id,
-                                   timeout, cancel, model, False)
+                                   timeout, cancel, model, False, session_name)
     # The current protocol acknowledges a thread setting, not a per-response model receipt.
     if report is not None and configured:
         report(configured, "configured")

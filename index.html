@@ -25,6 +25,7 @@
     <button id="language" class="mini" type="button">中文</button>
     <button id="context" class="mini" data-i18n="models">Models</button>
   </header>
+  <div id="pageConnection" class="connectionNotice" role="alert" hidden></div>
   <div id="repairs" hidden></div>
   <div class="floor" id="floor" hidden>
     <div class="between"><b id="phase"></b><small id="summary"></small></div>
@@ -80,6 +81,7 @@
 </div>
 <dialog id="modal" aria-labelledby="heading">
   <div class="between"><h2 id="heading"></h2><button id="dismiss" class="mini" data-i18n="close">Close</button></div>
+  <div id="dialogConnection" class="connectionNotice" role="alert" hidden></div>
   <div id="content"></div>
   <p id="modalError" class="warning" hidden role="alert"></p>
   <div class="launch"><button id="confirm" class="strong" data-i18n="confirm">Confirm</button></div>
