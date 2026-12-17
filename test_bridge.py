@@ -211,14 +211,25 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(running.result(1), "resumed")
 
     def test_expired_pre_meeting_deadline_cleared_by_start_during_wait(self):
-        self.b._POLL = .025
-        self.b._PRE_MEETING = .06
+        # Keep real transport polls but advance the bridge clock only after
+        # start_meeting. A slow CI worker must not race a 60 ms idle deadline.
+        self.b._POLL = .01
+        offset = 0
+        clock = Mock(monotonic=lambda: time.monotonic() + offset)
+        self.enterContext(patch.object(bridge, "time", clock))
         io, inbox = self.stream()
         self.listen(io, progress="test")
-        self.assertEqual(inbox.get(timeout=1)["method"], "notifications/progress")
-        self.b.start_meeting("room")
+        self.assertEqual(inbox.get(timeout=2).get("method"), "notifications/progress")
+        with self.b._cv:
+            seat = self.b._seats["room", "codex"]
+            deadline = seat.idle_until
+            self.assertGreater(deadline, clock.monotonic())
+            self.assertIsNone(self.b.start_meeting("room", required=["codex"]))
+            offset = self.b._PRE_MEETING + 1
+            self.assertGreater(clock.monotonic(), deadline)
+            self.assertEqual(seat.idle_until, 0)
         for _ in range(5):
-            self.assertEqual(inbox.get(timeout=1)["method"], "notifications/progress")
+            self.assertEqual(inbox.get(timeout=2).get("method"), "notifications/progress")
         self.b.finish_meeting("room")
         self.assertEqual(self.result(inbox, 1), bridge._FINISHED)
 
@@ -269,17 +280,18 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(inbox.get(timeout=1)["result"]["isError"])
 
     def test_short_client_renews_within_one_budget_then_stops(self):
-        self.b._POLL = .005
-        self.b._PRE_MEETING = .05
+        # Avoid depending on how fast CI can schedule a 5 ms poll.
+        self.b._POLL = 0
+        clock = self.enterContext(patch.object(bridge, "time"))
+        clock.monotonic.return_value = 100
         io, inbox = self.stream("another-client")
-        self.listen(io)
-        self.assertEqual(self.result(inbox, 1), bridge._RENEW)
-        for i in range(2, 20):
-            self.listen(io, ident=i)
-            if self.result(inbox, i) == bridge._IDLE:
-                break
-        else:
-            self.fail("Each short poll incorrectly restarted the idle timer")
+        for ident, elapsed in enumerate((0, 22, 44, 66, 88, 110, 119), 1):
+            clock.monotonic.return_value = 100 + elapsed
+            self.listen(io, ident=ident)
+            self.assertEqual(self.result(inbox, ident), bridge._RENEW)
+        clock.monotonic.return_value = 100 + 120
+        self.listen(io, ident=8)
+        self.assertEqual(self.result(inbox, 8), bridge._IDLE)
         self.assertEqual(self.b.status("room", "codex"), "joined")
         self.b.start_meeting("room")
         self.listen(io, ident=20)
